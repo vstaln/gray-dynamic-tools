@@ -45,12 +45,36 @@ One `.json` file per tool under `~/.gray/dynamic-tools/`:
 ```
 
 - `name`, `description`, `parameters` are shown to the model verbatim.
-- `run` is executed through `sh -c` when the model calls the tool. Each
-  `{args.key}` hole is replaced by the JSON encoding of that argument —
-  strings arrive quoted (`"hello world"`), so templates are injection-safe.
-  A missing key expands to `""`.
+- `run` is executed through `sh -c` (`cmd /C` on Windows) when the model
+  calls the tool, with each `{args.key}` hole filled in. See below.
 - Non-zero exit → tool error carrying stderr. Success → stdout (or stderr
   when stdout is empty).
+
+### Arguments in `run`
+
+An argument is always passed as text, so `$(…)`, backticks, quotes or `;`
+in it do not run.
+
+- `{args.key}` on its own is one word, whatever it holds. Don't add quotes.
+- Inside `"…"` it is the plain text: `"Hello {args.name}"`.
+- Inside `'…'` it is JSON, for request bodies: `'{"q": {args.q}}'`. `$`,
+  `` ` `` and `'` are written as JSON escapes there (`\u0024`).
+- Numbers and `true`/`false` go in as they are. A missing key is empty.
+
+If `run` starts another shell (`ssh`, `bash -c`, `eval`), put the inner
+command in single quotes with the hole bare inside it:
+`ssh host 'ls {args.dir}'`. Any other way, a call whose argument has special
+characters stops with an error instead of running. A hole that *is* the
+inner command, like `ssh host {args.cmd}`, runs it, since that is what it
+says.
+
+On Windows an argument with `"` or `%` in it stops with an error, because
+`cmd` has no safe way to take one.
+
+Two things are still up to the tool's author: an argument that starts with
+`-` can be read as an option (put `--` before it where the program allows),
+and code for another language, like `python -c "…"`, needs the argument
+passed beside the code, not inside it.
 
 Add, edit, or delete a file and the sidecar emits `host/tools_changed`; the
 host rebuilds the live tool set at the start of the next turn. No restart

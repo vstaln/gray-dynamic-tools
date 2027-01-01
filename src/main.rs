@@ -12,9 +12,8 @@
 //!
 //! `plugin/tools` reports the current set (protocol 1.3), `tool/call` runs
 //! the template through the platform shell (`sh -c`, `cmd /C` on Windows)
-//! with every `{args.k}` hole replaced by the
-//! JSON encoding of that argument (strings arrive quoted, so templates stay
-//! injection-safe; a missing key expands to `""`). The directory's mtime is
+//! with every `{args.k}` hole filled by [`template`] so that an argument
+//! can't run as a command. The directory's mtime is
 //! fingerprinted on every frame; a change emits `host/tools_changed` so the
 //! host refreshes the live set.
 
@@ -22,6 +21,9 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+
+mod template;
+use template::{Arg, Filled, Shell};
 
 fn manifest() -> Value {
     json!({
@@ -99,40 +101,19 @@ fn dir_signature(dir: &Path) -> Vec<(String, u128, u64)> {
     sig
 }
 
-/// Substitute `{args.key}` holes with `serde_json`'s encoding of the value
-/// (quoted for strings — injection-safe inside `sh -c`/`cmd`). Unknown or
-/// non-identifier holes are left untouched; a missing key becomes `""`.
-fn expand(template: &str, args: &Value) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(i) = rest.find("{args.") {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i + 6..];
-        let end = tail.find('}');
-        let valid = end.is_some_and(|j| {
-            !tail[..j].is_empty()
-                && tail[..j]
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        match (end, valid) {
-            (Some(j), true) => {
-                let key = &tail[..j];
-                let v = args
-                    .get(key)
-                    .cloned()
-                    .unwrap_or(Value::String(String::new()));
-                out.push_str(&serde_json::to_string(&v).unwrap_or_else(|_| "\"\"".into()));
-                rest = &tail[j + 1..];
+/// Fill the `{args.key}` holes of a `run` template for this platform's shell.
+fn expand(template: &str, args: &Value) -> Result<Filled, String> {
+    let shell = if cfg!(windows) { Shell::Cmd } else { Shell::Sh };
+    template::fill(template, shell, |key| {
+        args.get(key).map(|v| {
+            let json = v.to_string();
+            Arg {
+                text: v.as_str().map_or_else(|| json.clone(), String::from),
+                scalar: v.is_number() || v.is_boolean() || v.is_null(),
+                json,
             }
-            _ => {
-                out.push_str("{args.");
-                rest = tail;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+        })
+    })
 }
 
 /// Find the `run` template for `name`, expand it, execute via the platform
@@ -145,7 +126,7 @@ fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<String, String> {
     let Some(template) = run else {
         return Err(format!("unknown tool: {name}"));
     };
-    let script = expand(&template, args);
+    let Filled { script, env } = expand(&template, args)?;
     #[cfg(windows)]
     let mut shell = {
         let mut c = std::process::Command::new("cmd");
@@ -158,7 +139,7 @@ fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<String, String> {
         c.args(["-c", &script]);
         c
     };
-    match shell.stdin(std::process::Stdio::null()).output() {
+    match shell.envs(env).stdin(std::process::Stdio::null()).output() {
         Err(e) => Err(format!("couldn't spawn shell: {e}")),
         Ok(o) if o.status.success() => {
             let stdout = String::from_utf8_lossy(&o.stdout);
@@ -282,13 +263,18 @@ mod tests {
     }
 
     #[test]
-    fn expand_json_escapes_holes() {
-        let args = json!({"msg": "a b\"c", "n": 3, "flag": true});
-        let out = expand(
-            "echo {args.msg} --n {args.n} {args.flag} {args.missing} {args.",
-            &args,
-        );
-        assert_eq!(out, "echo \"a b\\\"c\" --n 3 true \"\" {args.");
+    fn expand_knows_json_types() {
+        let args = json!({"msg": "a b", "n": 3, "flag": true, "nil": null});
+        let out = expand("{args.n} {args.flag} {args.nil} {args.", &args).unwrap();
+        assert_eq!(out.script, "3 true null {args.");
+        assert!(out.env.is_empty());
+        let out = expand("echo {args.msg}", &args).unwrap();
+        if cfg!(windows) {
+            assert_eq!(out.script, "echo \"a b\"");
+        } else {
+            assert_eq!(out.script, "echo \"${GRAY_ARG_msg}\"");
+            assert_eq!(out.env, [("GRAY_ARG_msg".to_string(), "a b".to_string())]);
+        }
     }
 
     #[test]
@@ -328,6 +314,35 @@ mod tests {
         );
         assert!(r["result"]["content"].as_str().unwrap().contains("hello"));
         assert!(r["result"].get("is_error").is_none());
+    }
+
+    #[test]
+    fn arguments_never_run_as_commands() {
+        let dir = tmpdir("inject");
+        let flag = dir.join("ran");
+        let (touch, values) = if cfg!(windows) {
+            let touch = format!("type nul > {}", flag.display());
+            (touch.clone(), vec![format!("x\" & {touch} & \"")])
+        } else {
+            let touch = format!("touch {}", flag.display());
+            let values = vec![format!("$({touch})"), format!("`{touch}`")];
+            (touch, values)
+        };
+        for (i, run) in ["echo {args.who}", "echo \"{args.who}\""]
+            .iter()
+            .enumerate()
+        {
+            let tool = json!({
+                "name": format!("t{i}"), "description": "d", "run": run,
+                "parameters": {"type": "object", "properties": {"who": {"type": "string"}}},
+            });
+            std::fs::write(dir.join(format!("t{i}.json")), tool.to_string()).unwrap();
+            for v in values.iter().chain([&format!("x & {touch} & y")]) {
+                let name = format!("t{i}");
+                call(&dir, "tool/call", json!({"name": name, "args": {"who": v}}));
+                assert!(!flag.exists(), "{run} ran {v}");
+            }
+        }
     }
 
     #[test]
