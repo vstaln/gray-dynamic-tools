@@ -331,6 +331,35 @@ mod tests {
     }
 
     #[test]
+    fn arguments_never_run_as_commands() {
+        let dir = tmpdir("inject");
+        let flag = dir.join("ran");
+        let (touch, values) = if cfg!(windows) {
+            let touch = format!("type nul > {}", flag.display());
+            (touch.clone(), vec![format!("x\" & {touch} & \"")])
+        } else {
+            let touch = format!("touch {}", flag.display());
+            let values = vec![format!("$({touch})"), format!("`{touch}`")];
+            (touch, values)
+        };
+        for (i, run) in ["echo {args.who}", "echo \"{args.who}\""]
+            .iter()
+            .enumerate()
+        {
+            let tool = json!({
+                "name": format!("t{i}"), "description": "d", "run": run,
+                "parameters": {"type": "object", "properties": {"who": {"type": "string"}}},
+            });
+            std::fs::write(dir.join(format!("t{i}.json")), tool.to_string()).unwrap();
+            for v in values.iter().chain([&format!("x & {touch} & y")]) {
+                let name = format!("t{i}");
+                call(&dir, "tool/call", json!({"name": name, "args": {"who": v}}));
+                assert!(!flag.exists(), "{run} ran {v}");
+            }
+        }
+    }
+
+    #[test]
     fn tool_call_failure_and_unknown() {
         let dir = tmpdir("fail");
         let run = if cfg!(windows) {
